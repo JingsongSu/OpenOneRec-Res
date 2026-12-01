@@ -1,44 +1,39 @@
 """Qwen3 causal LM with branch-conditioned interleaved latent reasoning.
 
 This variant interleaves one latent "thinking" transition with every formal
-residual SID transition after SID-A.  The latent step is conditioned on the
-*actual previous hard SID* and the current branch-specific hidden state.
+residual SID transition after SID-A. The latent step is conditioned on the
+actual previous hard SID and the current branch-specific hidden state.
 
 Training (teacher forced):
-
     hA = backbone_hidden_at_sid_begin
     A  = ordinary LM target
-
-    # Before predicting B, think with the gold hard A.
     tB = hA + L0([hA, E(A)])
     hB = tB + R0([tB, E(A)])
     B  = head_B(hB)
 
-    # Before predicting C, think with the gold hard B.  hB already contains A.
     tC = hB + L1([hB, E(B)])
     hC = tC + R1([tC, E(B)])
     C  = head_C(hC)
 
-    # Before predicting D, think with the gold hard C.  hC contains A/B.
     tD = hC + L2([hC, E(C)])
     hD = tD + R2([tD, E(C)])
     D  = head_D(hD)
 
-Inference uses the exact same graph, except A/B/C are the hard SID values on
-each surviving beam branch.  Consequently each latent step sees what that
-branch actually generated before it reasons about the next SID layer.
+Inference uses exactly the same graph, with the hard A/B/C tokens produced
+on each beam branch.  No latent tokens or new prediction heads are needed.
 
-There are three latent reasoning blocks for a four-layer A/B/C/D SID.  There
-is no soft-SID lookahead, no latent token, no auxiliary latent CE, and no
-inference-only score fusion.  The original formal A CE and residual B/C/D CE
-are the only training objectives.
+Auxiliary CE, when enabled:
+    CE(head_B(tB), B), CE(head_C(tC), C), CE(head_D(tD), D)
+are added to the corresponding formal residual SID token losses, weighted by
+config.latent_reasoning_loss_weight.  This preserves the existing Trainer's
+LM + residual-SID loss aggregation without changing its backward path.
 """
-
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Optional, Tuple, Union
 
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -66,14 +61,11 @@ class ResidualSIDBlock(nn.Module):
 
 @dataclass
 class ResidualSIDCausalLMOutput(CausalLMOutputWithPast):
-    """Causal-LM output plus residual-SID loss fields."""
+    """Causal-LM output plus residual-SID and latent CE fields."""
 
     residual_sid_loss: Optional[torch.FloatTensor] = None
     residual_sid_token_losses: Optional[torch.FloatTensor] = None
     residual_sid_count: Optional[torch.LongTensor] = None
-
-    # Kept only for compatibility with the training loop API.  Branch-
-    # conditioned latent reasoning uses no separate auxiliary latent CE.
     latent_reasoning_loss: Optional[torch.FloatTensor] = None
     latent_reasoning_count: Optional[torch.LongTensor] = None
 
@@ -83,7 +75,6 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
 
     def __init__(self, config):
         super().__init__(config)
-
         starts = tuple(
             int(x)
             for x in getattr(config, "residual_sid_layer_starts", ())
@@ -99,7 +90,6 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
             )
         if any(size <= 0 for size in sizes):
             raise ValueError("Every residual SID layer size must be positive.")
-
         self.residual_sid_layer_starts: Tuple[int, ...] = starts
         self.residual_sid_layer_sizes: Tuple[int, ...] = sizes
         self.residual_sid_num_layers = len(starts)
@@ -112,13 +102,11 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
         self.residual_sid_dropout = float(
             getattr(config, "residual_sid_dropout", 0.1)
         )
-
         # Formal residual transitions: A->B, B->C, C->D.
         self.sid_residual_blocks = nn.ModuleList(
             ResidualSIDBlock(config.hidden_size, self.residual_sid_dropout)
             for _ in range(self.residual_sid_num_layers - 1)
         )
-
         self.latent_reasoning_enabled = bool(
             getattr(config, "latent_reasoning_enabled", True)
         )
@@ -129,8 +117,6 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
                 "branch_conditioned_interleaved",
             )
         )
-        # Here num_steps means the number of interleaved latent thoughts,
-        # namely one before B/C/D for four SID layers.
         self.latent_reasoning_num_steps = int(
             getattr(
                 config,
@@ -144,7 +130,6 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
         self.latent_reasoning_loss_weight = float(
             getattr(config, "latent_reasoning_loss_weight", 0.0)
         )
-
         expected_steps = self.residual_sid_num_layers - 1
         if self.latent_reasoning_enabled:
             if self.latent_reasoning_mode != "branch_conditioned_interleaved":
@@ -163,13 +148,14 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
                 raise ValueError(
                     "latent_reasoning_dropout must satisfy 0 <= dropout < 1."
                 )
-            if self.latent_reasoning_loss_weight != 0.0:
+            # CHANGED: auxiliary CE is allowed; ensure a finite nonnegative weight.
+            if (
+                not math.isfinite(self.latent_reasoning_loss_weight)
+                or self.latent_reasoning_loss_weight < 0.0
+            ):
                 raise ValueError(
-                    "branch_conditioned_interleaved uses only the formal "
-                    "A/B/C/D task losses; latent_reasoning_loss_weight must "
-                    "remain 0.0."
+                    "latent_reasoning_loss_weight must be finite and >= 0."
                 )
-
         # Three branch-conditioned thought blocks for B/C/D.
         self.latent_reasoning_blocks = nn.ModuleList(
             ResidualSIDBlock(
@@ -244,7 +230,6 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
             current: branch-specific state before predicting the next SID.
             previous_embedding: embedding of the actual previous hard SID.
             transition_index: 0/1/2 for A->B/B->C/C->D.
-
         Returns:
             thought: hidden state after the latent reasoning block.
             next_hidden: state used to predict the next formal SID.
@@ -257,7 +242,6 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
             current
             + self.latent_reasoning_blocks[transition_index](fused_latent)
         )
-
         fused_formal = torch.cat(
             [thought, previous_embedding],
             dim=-1,
@@ -272,13 +256,14 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
         self,
         raw_anchor: torch.Tensor,
         target_global_ids: torch.LongTensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Teacher-forced branch-conditioned loss for SID B/C/D.
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Teacher-forced B/C/D loss, optionally augmented with thought CE.
 
-        Training uses the gold previous SID at each step, exactly matching the
-        inference graph where each surviving beam uses its own selected hard
-        previous SID.  The only difference is teacher forcing versus beam
-        selection.
+        The original Trainer consumes residual_sid_token_losses to form its
+        weighted LM+SID objective. To retain that exact interface and avoid
+        duplicating gradients, weighted auxiliary CE is combined with each
+        existing per-layer residual CE before returning. The third return
+        value is the unweighted latent CE mean for inspection only.
         """
         if raw_anchor.ndim != 2:
             raise ValueError("raw_anchor must have shape [N, hidden].")
@@ -290,14 +275,13 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
                 "target_global_ids must have shape "
                 f"[N, {self.residual_sid_num_layers}]."
             )
-
         current = raw_anchor
         token_losses = []
-
+        latent_token_losses = []
         for layer in range(1, self.residual_sid_num_layers):
             previous_global_id = target_global_ids[:, layer - 1].long()
             previous_embedding = self.model.embed_tokens(previous_global_id)
-            _, current = self._interleaved_transition(
+            thought, current = self._interleaved_transition(
                 current=current,
                 previous_embedding=previous_embedding,
                 transition_index=layer - 1,
@@ -307,10 +291,26 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
                 target_global_ids=target_global_ids,
                 layer=layer,
             )
+            # CHANGED: thought predicts the NEXT SID (B/C/D), rather than the
+            # already supplied previous hard SID. The same head is reused.
+            if self.latent_reasoning_loss_weight > 0.0:
+                latent_ce = self._sid_layer_ce(
+                    hidden=thought,
+                    target_global_ids=target_global_ids,
+                    layer=layer,
+                )
+                latent_token_losses.append(latent_ce)
+                layer_loss = (
+                    layer_loss
+                    + self.latent_reasoning_loss_weight * latent_ce
+                )
             token_losses.append(layer_loss)
-
         stacked = torch.stack(token_losses, dim=-1)
-        return stacked.mean(), stacked
+        latent_reasoning_loss = (
+            torch.stack(latent_token_losses, dim=-1).mean()
+            if latent_token_losses else None
+        )
+        return stacked.mean(), stacked, latent_reasoning_loss
 
     def forward(
         self,
@@ -335,7 +335,6 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
             if return_dict is not None
             else self.config.use_return_dict
         )
-
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -350,7 +349,6 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
             **kwargs,
         )
         last_hidden_state = outputs.last_hidden_state
-
         if isinstance(logits_to_keep, int):
             hidden_slice = (
                 slice(-logits_to_keep, None)
@@ -364,7 +362,6 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
             logits = last_hidden_state[:, hidden_slice, :]
         else:
             logits = self.lm_head(last_hidden_state[:, hidden_slice, :])
-
         loss = None
         if labels is not None:
             loss = self.loss_function(
@@ -376,7 +373,8 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
         residual_sid_loss = None
         residual_sid_token_losses = None
         residual_sid_count = None
-
+        latent_reasoning_loss = None
+        latent_reasoning_count = None
         if (
             residual_sid_anchor_indices is not None
             and residual_sid_target_global_ids is not None
@@ -389,10 +387,10 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
             batch_index = residual_sid_anchor_indices[:, 0].long()
             sequence_index = residual_sid_anchor_indices[:, 1].long()
             raw_anchor = last_hidden_state[batch_index, sequence_index]
-
             (
                 residual_sid_loss,
                 residual_sid_token_losses,
+                latent_reasoning_loss,
             ) = self.compute_residual_sid_loss(
                 raw_anchor=raw_anchor,
                 target_global_ids=residual_sid_target_global_ids,
@@ -402,7 +400,8 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
                 dtype=torch.long,
                 device=last_hidden_state.device,
             )
-
+            if latent_reasoning_loss is not None:
+                latent_reasoning_count = residual_sid_count
         if not return_dict:
             base = (
                 logits,
@@ -411,7 +410,6 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
                 outputs.attentions,
             )
             return ((loss,) + base) if loss is not None else base
-
         return ResidualSIDCausalLMOutput(
             loss=loss,
             logits=logits,
@@ -421,6 +419,6 @@ class Qwen3ForCausalLMResidualSID(Qwen3ForCausalLM):
             residual_sid_loss=residual_sid_loss,
             residual_sid_token_losses=residual_sid_token_losses,
             residual_sid_count=residual_sid_count,
-            latent_reasoning_loss=None,
-            latent_reasoning_count=None,
+            latent_reasoning_loss=latent_reasoning_loss,
+            latent_reasoning_count=latent_reasoning_count,
         )
